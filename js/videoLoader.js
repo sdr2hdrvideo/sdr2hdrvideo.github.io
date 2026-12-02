@@ -40,7 +40,47 @@ window.App = window.App || {};
 window.App.videoLoader = (function () {
   'use strict';
 
-  const SEEK_TIMEOUT_MS = 8000;
+  // Seeks and decoding run against an in-memory blob, so they are local and
+  // fast; the generous limit is for slow or busy devices, not the network.
+  const SEEK_TIMEOUT_MS = 20000;
+  // A download is only abandoned when no bytes arrive for this long, so a
+  // slow-but-moving connection (conference wifi) is never cut off.
+  const STALL_TIMEOUT_MS = 30000;
+  const FETCH_ATTEMPTS = 4;
+
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+  /** One download attempt, aborted only if the connection stalls. */
+  async function fetchBlobOnce(url) {
+    const ctrl = new AbortController();
+    let timer = setTimeout(() => ctrl.abort(), STALL_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+      const reader = res.body.getReader();
+      const chunks = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        clearTimeout(timer);
+        timer = setTimeout(() => ctrl.abort(), STALL_TIMEOUT_MS);
+      }
+      return new Blob(chunks, { type: res.headers.get('content-type') || 'video/mp4' });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Download a whole video, retrying with backoff on failure or stall. */
+  async function fetchBlob(url) {
+    let lastErr;
+    for (let attempt = 0; attempt < FETCH_ATTEMPTS; attempt++) {
+      if (attempt) await sleep(1000 * 2 ** (attempt - 1));
+      try { return await fetchBlobOnce(url); } catch (e) { lastErr = e; }
+    }
+    throw new Error(`download failed after ${FETCH_ATTEMPTS} attempts: ${lastErr && lastErr.message}`);
+  }
 
   /**
    * Marker thrown when the source File object has been invalidated by the
@@ -69,7 +109,7 @@ window.App.videoLoader = (function () {
         // folder rather than dying with a useless "video error" message.
         const me = el && el.error;
         const isBlob = typeof el.src === 'string' && el.src.startsWith('blob:');
-        const looksStale = isBlob && me && (
+        const looksStale = isBlob && !el._fetchedBlob && me && (
           me.code === 2 /* MEDIA_ERR_NETWORK */ ||
           me.code === 4 /* MEDIA_ERR_SRC_NOT_SUPPORTED */
         );
@@ -120,7 +160,14 @@ window.App.videoLoader = (function () {
     // preflight, which file:// URLs can never satisfy (no headers possible).
     // For blob: URLs from our folder picker, the URL is already same-origin
     // with the page so no CORS is involved either way.
-    video.src = url;
+    // Download the whole file first (retrying on a flaky connection), then
+    // decode from memory. Folder-picker blob: URLs are already local.
+    let objectUrl = null;
+    if (typeof fetch === 'function' && !url.startsWith('blob:')) {
+      objectUrl = URL.createObjectURL(await fetchBlob(url));
+      video._fetchedBlob = true;
+    }
+    video.src = objectUrl || url;
 
     // Wait for metadata so we know dimensions.
     await waitForEvent(video, 'loadedmetadata');
@@ -181,6 +228,7 @@ window.App.videoLoader = (function () {
       // Detach the source so the video element can be GC'd.
       video.removeAttribute('src');
       video.load();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     }
 
     return { textures, width: W, height: H };
