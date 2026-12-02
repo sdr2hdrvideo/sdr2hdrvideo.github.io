@@ -130,7 +130,13 @@ window.App.videoLoader = (function () {
 
     // Make sure enough data is buffered to seek anywhere.
     if (video.readyState < 2 /* HAVE_CURRENT_DATA */) {
+      // iOS Safari ignores preload="auto" and won't buffer frame data until
+      // play() is called, so nudge it (muted + playsInline allow this without
+      // a gesture), then pause once data arrives.
+      const nudge = video.play();
+      if (nudge && nudge.catch) nudge.catch(() => {});
       await waitForEvent(video, 'loadeddata');
+      video.pause();
     }
 
     // Seek + capture each frame.

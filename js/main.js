@@ -149,6 +149,7 @@
 
   function mountSections() {
     const sectionEls = document.querySelectorAll('.comp-section');
+    const sectionRoots = new Map();   // ComparisonSection -> its <section> element
     sectionEls.forEach(secEl => {
       const sectionId = secEl.dataset.sectionId;
       const mount = secEl.querySelector('.comp-mount');
@@ -184,27 +185,54 @@
         onActivate: (s) => activateSection(s),
       });
       appState.sections.push(sec);
+      sectionRoots.set(sec, secEl);
     });
 
-    // Auto-load every section's first scene so visitors don't land on
-    // panels stuck in the "loading" state. Sections load in PARALLEL so
-    // the user doesn't have to scroll past a half-loaded page or click
-    // play just to trigger lazy-load on a section. The previous sequential
-    // version meant later sections kept their "loading…" overlay until
-    // the user interacted with them.
-    Promise.all(
-      appState.sections.map(sec =>
-        sec._loadScene().catch(e => console.warn('section autoload failed', e))
-      )
-    ).then(() => {
-      // Auto-play only the first section (In-the-Wild Videos). All other
-      // sections start paused so the page isn't overwhelming on load.
-      if (appState.sections.length) appState.sections[0].sync.play();
-    });
+    lazyLoadSectionsOnScroll(sectionRoots);
 
     // Pre-activate the first section so keyboard shortcuts have a sane
     // default target before the user has clicked anything.
     if (appState.sections.length) activateSection(appState.sections[0]);
+  }
+
+  /* Sections are decoded lazily: each one loads the first time it comes
+   * within SECTION_NEAR_MARGIN_PX of the viewport, and then stays loaded.
+   * Loading all five up front ran ten HEVC decoders at once and pinned
+   * every clip (~123 MB of rgba16float frames each) in GPU memory, which is
+   * fatal on a phone. */
+  const SECTION_NEAR_MARGIN_PX = 300;
+
+  function lazyLoadSectionsOnScroll(sectionRoots) {
+    if (!appState.sections.length) return;
+
+    const started = new Set();
+    const load = (sec) => {
+      if (started.has(sec)) return;
+      started.add(sec);
+      sec._loadScene()
+        .then(() => sec.sync.play())
+        .catch(e => console.warn('section autoload failed', e));
+    };
+
+    // No IntersectionObserver (very old browser): load everything up front.
+    if (typeof IntersectionObserver === 'undefined') {
+      appState.sections.forEach(load);
+      return;
+    }
+
+    const byEl = new Map();   // section root element -> ComparisonSection
+    for (const [sec, el] of sectionRoots) if (el) byEl.set(el, sec);
+
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const sec = byEl.get(entry.target);
+        io.unobserve(entry.target);
+        if (sec) load(sec);
+      }
+    }, { rootMargin: `${SECTION_NEAR_MARGIN_PX}px 0px` });
+
+    for (const el of byEl.keys()) io.observe(el);
   }
 
   let activeSection = null;
