@@ -46,7 +46,7 @@ window.App.videoLoader = (function () {
   // A download is only abandoned when no bytes arrive for this long, so a
   // slow-but-moving connection (conference wifi) is never cut off.
   const STALL_TIMEOUT_MS = 30000;
-  const FETCH_ATTEMPTS = 4;
+  const FETCH_ATTEMPTS = 6;
 
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -66,7 +66,15 @@ window.App.videoLoader = (function () {
         clearTimeout(timer);
         timer = setTimeout(() => ctrl.abort(), STALL_TIMEOUT_MS);
       }
-      return new Blob(chunks, { type: res.headers.get('content-type') || 'video/mp4' });
+      const blob = new Blob(chunks, { type: res.headers.get('content-type') || 'video/mp4' });
+      // A connection dropped mid-body can end the stream cleanly with fewer
+      // bytes than promised; reject so the caller retries instead of
+      // handing the decoder a truncated file.
+      const expected = Number(res.headers.get('content-length'));
+      if (expected && !res.headers.get('content-encoding') && blob.size !== expected) {
+        throw new Error(`truncated download (${blob.size}/${expected} bytes) for ${url}`);
+      }
+      return blob;
     } finally {
       clearTimeout(timer);
     }
@@ -163,14 +171,25 @@ window.App.videoLoader = (function () {
     // Download the whole file first (retrying on a flaky connection), then
     // decode from memory. Folder-picker blob: URLs are already local.
     let objectUrl = null;
-    if (typeof fetch === 'function' && !url.startsWith('blob:')) {
-      objectUrl = URL.createObjectURL(await fetchBlob(url));
-      video._fetchedBlob = true;
+    const canFetch = typeof fetch === 'function' && !url.startsWith('blob:');
+    // A download can succeed yet still be unreadable (partial or error body
+    // from a struggling server), so re-download if the metadata won't parse.
+    for (let attempt = 0; ; attempt++) {
+      if (canFetch) {
+        objectUrl = URL.createObjectURL(await fetchBlob(url));
+        video._fetchedBlob = true;
+      }
+      video.src = objectUrl || url;
+      try {
+        // Wait for metadata so we know dimensions.
+        await waitForEvent(video, 'loadedmetadata');
+        break;
+      } catch (err) {
+        if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
+        if (!canFetch || attempt >= 2) throw err;
+        await sleep(1000 * 2 ** attempt);
+      }
     }
-    video.src = objectUrl || url;
-
-    // Wait for metadata so we know dimensions.
-    await waitForEvent(video, 'loadedmetadata');
     const W = video.videoWidth;
     const H = video.videoHeight;
     if (!W || !H) throw new Error(`Video has no dimensions: ${url}`);
