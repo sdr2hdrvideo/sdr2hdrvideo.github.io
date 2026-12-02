@@ -280,7 +280,11 @@ fn linearize_video_input(c: vec4<f32>) -> vec4<f32> {
     body: `
 @fragment fn fs(in:VSO) -> @location(0) vec4<f32> {
   // NO linearize_video_input — SDR input is already linear-sRGB.
-  let c = textureSample(t, s, in.uv);
+  // 8-bit 4:2:0 SDR decodes to float with slightly negative channels at
+  // sharp edges. Left unclamped, L_in goes ~0/negative and mantiuk_color
+  // divides by it, turning those pixels into saturated red/blue speckle.
+  var c = textureSample(t, s, in.uv);
+  c = vec4<f32>(max(c.rgb, vec3<f32>(0.0)), c.a);
   let e  = u.exposure;
   let ss = u.sat;
 
